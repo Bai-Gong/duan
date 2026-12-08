@@ -26,6 +26,7 @@ import {
   Pause,
   Play,
   Plus,
+  RotateCcw,
   Search,
   Square,
   Sun,
@@ -62,6 +63,8 @@ const createGroup = (id: number): QueueGroup => ({
 });
 const filename = (entry: SourceEntry) =>
   entry.info?.name ?? entry.path.split(/[\\/]/).pop() ?? entry.path;
+const canRetry = (entry: SourceEntry) =>
+  entry.state === "failed" || entry.state === "stopped";
 const stateLabels = {
   running: "正在编码",
   done: "已完成",
@@ -192,11 +195,9 @@ export function AppShell() {
           ...g,
           ...patch,
           entries: reset
-            ? g.entries.map((e) => ({
-                ...e,
-                state: undefined,
-                result: undefined,
-              }))
+            ? g.entries.map((e) => canRetry(e) ? e : {
+                ...e, state: undefined, result: undefined,
+              })
             : g.entries,
         };
       }),
@@ -299,17 +300,21 @@ export function AppShell() {
       setNotice(String(e));
     }
   }
-  async function start() {
+  async function start(only?: Focus) {
     if (working.current || !ready || !isTauri()) return;
+    const targetGroups = only
+      ? groups.filter((group) => group.id === only.group && !group.loading)
+      : groups;
     working.current = true;
     pauseRequested.current = false;
     setRunning(true);
     setPausing(false);
     setLogTab(false);
     try {
-      for (const g of groups) {
+      for (const g of targetGroups) {
         for (const e of g.entries) {
           if (pauseRequested.current) break;
+          if (only && (e.path !== only.path || !canRetry(e))) continue;
           if (e.state === "done" || issueFor(e, presets[g.preset])) continue;
           const id = nextJob.current++;
           activeJob.current = id;
@@ -831,6 +836,15 @@ export function AppShell() {
                       {currentReason || "所选预设的轨道参数通过预检"}
                     </p>
                     {entry.result && <p className="path">{entry.result}</p>}
+                    {canRetry(entry) && (
+                      <button
+                        disabled={running || active.loading || !!currentReason}
+                        onClick={() => void start({ group: active.id, path: entry.path })}
+                      >
+                        <RotateCcw size={13} />
+                        重试此任务
+                      </button>
+                    )}
                     <button
                       disabled={running || active.loading}
                       onClick={remove}
