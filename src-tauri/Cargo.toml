@@ -17,6 +17,8 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
+ye = { git = "https://github.com/Bai-Gong/ye.git", rev = "0207bb871a1be7a9f759dec563debd7db7864748", default-features = false, features = ["mp4", "wav", "h264", "aac", "png"] }
 # protocol-asset：启用 tauri.conf.json 的 assetProtocol（媒体文件 convertFileSrc 主路径）所必需，
 # 缺失时 tauri-build 校验失败（zhi 仓库 cargo check 实测）。
 tauri = { version = "2", features = ["protocol-asset"] }

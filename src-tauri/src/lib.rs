@@ -1,4 +1,6 @@
-// 界面阶段只启动桌面外壳；媒体命令等待冶接口稳定后接入。
+mod media;
+mod queue;
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -6,6 +8,13 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_log::Builder::new().build())
+        .manage(queue::QueueControl::default())
+        .invoke_handler(tauri::generate_handler![
+            media::inspect_media,
+            media::thumbnail,
+            queue::encode_job,
+            queue::stop_job
+        ])
         .run(tauri::generate_context!())
         .expect("error while running duan");
 }

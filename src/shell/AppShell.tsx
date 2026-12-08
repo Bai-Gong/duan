@@ -1,596 +1,1045 @@
-import { applyResolvedTheme, applyNativeTheme } from "@baigong/fang/glass";
-import { open } from "@tauri-apps/plugin-dialog";
-import { isTauri } from "@tauri-apps/api/core";
+import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { PanelDivider } from "./PanelDivider";
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { open } from "@tauri-apps/plugin-dialog";
+import { applyResolvedTheme, applyNativeTheme } from "@baigong/fang/glass";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+} from "react";
 import {
   ArrowRight,
   AudioLines,
   Check,
+  ChevronDown,
   ChevronRight,
-  CircleHelp,
-  Film,
+  File,
+  FileVideo,
+  Folder,
   FolderOpen,
+  Headphones,
+  Image as ImageIcon,
   ListVideo,
   Moon,
+  Pause,
+  Play,
+  Plus,
   Search,
-  Settings2,
-  SlidersHorizontal,
-  Sparkles,
+  Square,
   Sun,
-  Video,
+  TriangleAlert,
   X,
 } from "lucide-react";
+import { PanelDivider } from "./PanelDivider";
+import {
+  clockTime,
+  issueFor,
+  presets,
+  trackSummary,
+  type QueueGroup,
+  type SourceEntry,
+  type SourceInfo,
+} from "./media";
 
 type Page = "queue" | "presets";
-const presets = [
-  {
-    name: "H.264 · 1080p",
-    detail: "日常视频 · 均衡画质与体积",
-    type: "视频",
-    format: "MP4",
-    video: "H.264",
-    quality: "1080p",
-    icon: Video,
-  },
-  {
-    name: "H.264 · 720p",
-    detail: "更小体积 · 便于传递与分享",
-    type: "视频",
-    format: "MP4",
-    video: "H.264",
-    quality: "720p",
-    icon: Film,
-  },
-  {
-    name: "H.264 · 原始尺寸",
-    detail: "原始尺寸 · 为画面保留空间",
-    type: "视频",
-    format: "MP4",
-    video: "H.264",
-    quality: "跟随源文件",
-    icon: Sparkles,
-  },
-  {
-    name: "AAC · 音频",
-    detail: "纯音频 · 收集片段中的声音",
-    type: "音频",
-    format: "M4A",
-    video: "—",
-    quality: "AAC",
-    icon: AudioLines,
-  },
-];
-const navigation = [
-  { id: "queue", label: "转码队列", icon: ListVideo },
-  { id: "presets", label: "预设库", icon: SlidersHorizontal },
-] as const;
+type Focus = { group: number; path: string };
+type Progress = { processedUs: number; totalUs: number };
+type Activity = Focus & {
+  id: number;
+  name: string;
+  preset: string;
+  directory: string;
+  progress: Progress;
+};
+const createGroup = (id: number): QueueGroup => ({
+  id,
+  name: `分组 ${id}`,
+  preset: 0,
+  outputDir: "",
+  entries: [],
+});
+const filename = (entry: SourceEntry) =>
+  entry.info?.name ?? entry.path.split(/[\\/]/).pop() ?? entry.path;
+const stateLabels = {
+  running: "正在编码",
+  done: "已完成",
+  failed: "失败",
+  stopped: "已停止",
+} as const;
+
+function PanelTitle({
+  title,
+  aside,
+  children,
+}: {
+  title: string;
+  aside?: string;
+  children?: ReactNode;
+}) {
+  return (
+    <header className="panel-title">
+      <strong>{title}</strong>
+      {aside && <span>{aside}</span>}
+      <div className="push" />
+      {children}
+    </header>
+  );
+}
+function Thumb({
+  entry,
+  large = false,
+}: {
+  entry?: Pick<SourceEntry, "thumbnail" | "info">;
+  large?: boolean;
+}) {
+  const Icon = entry?.info?.tracks.some((t) => t.kind === "视频")
+    ? FileVideo
+    : entry
+      ? AudioLines
+      : ImageIcon;
+  return (
+    <span className={`thumb ${large ? "large" : ""}`}>
+      {entry?.thumbnail ? (
+        <img src={entry.thumbnail} alt="素材首帧" />
+      ) : (
+        <Icon size={large ? 32 : 19} />
+      )}
+    </span>
+  );
+}
 
 export function AppShell() {
-  const [leftWidth, setLeftWidth] = useState(190);
-  const [rightWidth, setRightWidth] = useState(260);
   const [page, setPage] = useState<Page>("queue");
-  const [dark, setDark] = useState(false);
+  const [dark, setDark] = useState(true);
+  const [menu, setMenu] = useState("");
+  const [groups, setGroups] = useState<QueueGroup[]>([createGroup(1)]);
+  const [activeId, setActiveId] = useState(1);
+  const [focus, setFocus] = useState<Focus | null>(null);
+  const [selected, setSelected] = useState(0);
+  const [filter, setFilter] = useState("全部");
+  const [query, setQuery] = useState("");
+  const [details, setDetails] = useState(true);
+  const [leftWidth, setLeftWidth] = useState(242),
+    [rightWidth, setRightWidth] = useState(384);
+  const [collapsed, setCollapsed] = useState<number[]>([]);
+  const [activity, setActivity] = useState<Activity | null>(null);
+  const [running, setRunning] = useState(false),
+    [pausing, setPausing] = useState(false);
+  const [logTab, setLogTab] = useState(false),
+    [notice, setNotice] = useState("");
+  const [logs, setLogs] = useState<string[]>([]);
+  const nextGroup = useRef(2),
+    nextJob = useRef(1),
+    working = useRef(false),
+    pauseRequested = useRef(false),
+    activeJob = useRef(0);
+  const thumbs = useRef(new Set<string>());
+  const fileMenu = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const all = thumbs.current;
+    return () => {
+      for (const url of all) URL.revokeObjectURL(url);
+    };
+  }, []);
   useEffect(() => {
     const theme = dark ? "dark" : "light";
     applyResolvedTheme(theme);
-    void applyNativeTheme(theme, isTauri() ? value => getCurrentWindow().setTheme(value) : undefined).catch(console.warn);
+    void applyNativeTheme(
+      theme,
+      isTauri() ? (v) => getCurrentWindow().setTheme(v) : undefined,
+    ).catch(console.warn);
   }, [dark]);
-  const [query, setQuery] = useState("");
-  const [filter, setFilter] = useState("全部");
-  const [selected, setSelected] = useState(0);
-  // Preset browsing is separate from a group's output choice.
-  const [groups, setGroups] = useState([
-    { id: 1, name: "分组 1", preset: 0, outputDir: "" },
-  ]);
-  const [activeGroupId, setActiveGroupId] = useState(1);
-  const [detailsOpen, setDetailsOpen] = useState(false);
-  const [folderError, setFolderError] = useState("");
-  const showGroup = (id: number) => {
-    setActiveGroupId(id);
-    setDetailsOpen(true);
-    setFolderError("");
-  };
-  const nextGroupId = useRef(2);
-  const activeGroup =
-    groups.find((group) => group.id === activeGroupId) ?? groups[0];
-  const updateGroup = (
+  useEffect(() => {
+    if (!menu) return;
+    const close = (event: PointerEvent) => {
+      if (!fileMenu.current?.contains(event.target as Node)) setMenu("");
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMenu("");
+    };
+    window.addEventListener("pointerdown", close);
+    window.addEventListener("keydown", escape);
+    return () => {
+      window.removeEventListener("pointerdown", close);
+      window.removeEventListener("keydown", escape);
+    };
+  }, [menu]);
+  const active = groups.find((g) => g.id === activeId) ?? groups[0];
+  const entry =
+    focus?.group === active.id
+      ? active.entries.find((e) => e.path === focus.path)
+      : undefined;
+  const count = groups.reduce((n, g) => n + g.entries.length, 0);
+  const ready = groups.some((g) =>
+    g.entries.some(
+      (e) => e.state !== "done" && !issueFor(e, presets[g.preset]),
+    ),
+  );
+  const preset = presets[page === "queue" ? active.preset : selected];
+  const setGroup = (
     id: number,
-    patch: Partial<{ name: string; preset: number; outputDir: string }>,
+    patch: Partial<Omit<QueueGroup, "entries" | "id">>,
   ) =>
-    setGroups((previous) =>
-      previous.map((group) =>
-        group.id === id ? { ...group, ...patch } : group,
+    setGroups((gs) =>
+      gs.map((g) => {
+        if (g.id !== id) return g;
+        const reset =
+          (patch.preset !== undefined && patch.preset !== g.preset) ||
+          (patch.outputDir !== undefined && patch.outputDir !== g.outputDir);
+        return {
+          ...g,
+          ...patch,
+          entries: reset
+            ? g.entries.map((e) => ({
+                ...e,
+                state: undefined,
+                result: undefined,
+              }))
+            : g.entries,
+        };
+      }),
+    );
+  const setEntry = (id: number, path: string, patch: Partial<SourceEntry>) =>
+    setGroups((gs) =>
+      gs.map((g) =>
+        g.id !== id
+          ? g
+          : {
+              ...g,
+              entries: g.entries.map((e) =>
+                e.path === path ? { ...e, ...patch } : e,
+              ),
+            },
       ),
     );
+  const selectGroup = (id: number) => {
+    setActiveId(id);
+    setFocus(null);
+    setDetails(true);
+  };
   const addGroup = () => {
-    const id = nextGroupId.current++;
-    setGroups((previous) => [
-      ...previous,
-      { id, name: `分组 ${id}`, preset: 0, outputDir: "" },
-    ]);
-    setActiveGroupId(id);
-    setDetailsOpen(false);
+    const id = nextGroup.current++;
+    setGroups((gs) => [...gs, createGroup(id)]);
+    selectGroup(id);
+    setPage("queue");
   };
-  const chooseOutputDir = async () => {
-    const groupId = activeGroup.id;
-    setFolderError("");
+  async function addSources(group = active) {
+    if (!isTauri() || group.loading || working.current) return;
+    setGroup(group.id, { loading: true, dialogError: undefined });
+    setPage("queue");
     try {
-      const directory = await open({
-        directory: true,
-        multiple: false,
-        title: `选择${activeGroup.name}的保存位置`,
+      const paths = await open({
+        multiple: true,
+        title: `导入素材到${group.name}`,
+        filters: [
+          { name: "媒体素材", extensions: ["mp4", "mov", "m4a", "wav"] },
+        ],
       });
-      if (typeof directory === "string")
-        updateGroup(groupId, { outputDir: directory });
-    } catch {
-      setFolderError("无法打开目录选择器，可直接输入保存路径。");
+      const existing = new Set(group.entries.map((e) => e.path));
+      for (const path of new Set(paths ?? [])) {
+        if (existing.has(path)) continue;
+        const item: SourceEntry = { path };
+        try {
+          item.info = await invoke<SourceInfo>("inspect_media", { path });
+        } catch (error) {
+          item.error = String(error);
+        }
+        setGroups((gs) =>
+          gs.map((g) =>
+            g.id === group.id ? { ...g, entries: [...g.entries, item] } : g,
+          ),
+        );
+        setActiveId(group.id);
+        setFocus({ group: group.id, path });
+        setDetails(true);
+        if (
+          item.info?.tracks.some((t) => t.kind === "视频" && !t.decoderIssue)
+        ) {
+          try {
+            const png = await invoke<ArrayBuffer>("thumbnail", { path });
+            const url = URL.createObjectURL(
+              new Blob([png], { type: "image/png" }),
+            );
+            thumbs.current.add(url);
+            setEntry(group.id, path, { thumbnail: url });
+          } catch {
+            /* Probe metadata remains valid when frame decoding fails. */
+          }
+        }
+      }
+    } catch (error) {
+      setGroup(group.id, { dialogError: String(error) });
+    } finally {
+      setGroup(group.id, { loading: false });
     }
+  }
+  const remove = () => {
+    if (!entry || working.current || active.loading) return;
+    if (entry.thumbnail) {
+      URL.revokeObjectURL(entry.thumbnail);
+      thumbs.current.delete(entry.thumbnail);
+    }
+    setGroups((gs) =>
+      gs.map((g) =>
+        g.id === active.id
+          ? { ...g, entries: g.entries.filter((e) => e.path !== entry.path) }
+          : g,
+      ),
+    );
+    setFocus(null);
   };
-  const [settings, setSettings] = useState(false);
-  const dialogRef = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (settings) dialog?.showModal();
-    else dialog?.close();
-  }, [settings]);
-  const current = presets[page === "queue" ? activeGroup.preset : selected];
+  async function chooseDir() {
+    const id = active.id;
+    try {
+      const dir = await open({ directory: true, title: "选择分组的输出目录" });
+      if (typeof dir === "string") setGroup(id, { outputDir: dir });
+    } catch (e) {
+      setNotice(String(e));
+    }
+  }
+  async function start() {
+    if (working.current || !ready || !isTauri()) return;
+    working.current = true;
+    pauseRequested.current = false;
+    setRunning(true);
+    setPausing(false);
+    setLogTab(false);
+    try {
+      for (const g of groups) {
+        for (const e of g.entries) {
+          if (pauseRequested.current) break;
+          if (e.state === "done" || issueFor(e, presets[g.preset])) continue;
+          const id = nextJob.current++;
+          activeJob.current = id;
+          setActivity({
+            id,
+            group: g.id,
+            path: e.path,
+            name: filename(e),
+            preset: presets[g.preset].name,
+            directory: g.outputDir || "源文件目录",
+            progress: { processedUs: 0, totalUs: 0 },
+          });
+          setEntry(g.id, e.path, { state: "running", result: undefined });
+          const events = new Channel<Progress>();
+          events.onmessage = (p) =>
+            setActivity((a) => (a?.id === id ? { ...a, progress: p } : a));
+          try {
+            const output = await invoke<string>("encode_job", {
+              jobId: id,
+              source: e.path,
+              directory: g.outputDir,
+              preset: presets[g.preset].id,
+              events,
+            });
+            setEntry(g.id, e.path, { state: "done", result: output });
+            setLogs((log) => [...log, `已完成　${filename(e)} → ${output}`]);
+            setActivity((a) =>
+              a?.id === id
+                ? { ...a, progress: { processedUs: 1, totalUs: 1 } }
+                : a,
+            );
+          } catch (err) {
+            const text = String(err);
+            const stopped = /cancelled|任务已停止/.test(text);
+            setEntry(g.id, e.path, {
+              state: stopped ? "stopped" : "failed",
+              result: text,
+            });
+            setLogs((log) => [
+              ...log,
+              `${stopped ? "已停止" : "失败"}　${filename(e)} · ${text}`,
+            ]);
+          } finally {
+            activeJob.current = 0;
+          }
+        }
+        if (pauseRequested.current) break;
+      }
+    } finally {
+      working.current = false;
+      setRunning(false);
+      setPausing(false);
+    }
+  }
+  function pause() {
+    pauseRequested.current = !pauseRequested.current;
+    setPausing(pauseRequested.current);
+  }
+  async function stop() {
+    pauseRequested.current = true;
+    setPausing(true);
+    const id = activeJob.current;
+    if (id)
+      try {
+        await invoke("stop_job", { jobId: id });
+      } catch (e) {
+        setNotice(String(e));
+      }
+  }
+  const cmd = (f: () => void) => () => {
+    setMenu("");
+    f();
+  };
+  const toggleCollapse = (id: number) =>
+    setCollapsed((xs) =>
+      xs.includes(id) ? xs.filter((v) => v !== id) : [...xs, id],
+    );
+  const percent = activity?.progress.totalUs
+    ? Math.round(
+        100 *
+          Math.min(
+            1,
+            activity.progress.processedUs / activity.progress.totalUs,
+          ),
+      )
+    : 0;
+  const importDisabled = !isTauri() || groups.some((g) => g.loading) || running;
+  const currentState =
+    activity &&
+    groups
+      .find((g) => g.id === activity.group)
+      ?.entries.find((e) => e.path === activity.path)?.state;
+  const currentReason = entry && issueFor(entry, presets[active.preset]);
+  const groupMenu = (
+    <>
+      <label>
+        分组名称
+        <input
+          value={active.name}
+          disabled={running}
+          onChange={(e) => setGroup(active.id, { name: e.target.value })}
+          onBlur={() => {
+            if (!active.name.trim())
+              setGroup(active.id, { name: `分组 ${active.id}` });
+          }}
+        />
+      </label>
+      <label>
+        输出预设
+        <select
+          value={active.preset}
+          disabled={running}
+          onChange={(e) =>
+            setGroup(active.id, { preset: Number(e.target.value) })
+          }
+        >
+          {presets.map((p, i) => (
+            <option key={p.id} value={i}>
+              {p.name}
+            </option>
+          ))}
+        </select>
+      </label>
+      <label>
+        输出目录
+        <input
+          value={active.outputDir}
+          disabled={running}
+          placeholder="源文件目录"
+          onChange={(e) => setGroup(active.id, { outputDir: e.target.value })}
+        />
+      </label>
+      <button disabled={!isTauri() || running} onClick={() => void chooseDir()}>
+        <FolderOpen size={15} />
+        选择输出目录
+      </button>
+      {groups.length > 1 && (
+        <button
+          disabled={running || active.loading || !!active.entries.length}
+          onClick={() => {
+            setGroups((gs) => gs.filter((g) => g.id !== active.id));
+            selectGroup(groups.find((g) => g.id !== active.id)!.id);
+          }}
+        >
+          移除空分组
+        </button>
+      )}
+    </>
+  );
   return (
-    <div className="app-shell fang-glass-shell">
-      <header className="top-bar fang-glass-surface fang-glass-chrome" data-tauri-drag-region>
-        <div className="brand">
-          <span className="brand-mark">锻</span>
-          <strong>
-            百工<span>·</span>锻
-          </strong>
-          <span className="brand-caption">媒体转码</span>
-        </div>
-        <div className="top-actions">
-          <span className="preview-badge">界面预览</span>
-          <button
-            className="icon-button"
-            aria-label={dark ? "切换浅色主题" : "切换深色主题"}
-            onClick={() => setDark(!dark)}
-          >
-            {dark ? <Sun size={18} /> : <Moon size={18} />}
-          </button>
-          <button
-            className="icon-button"
-            aria-label="界面说明"
-            onClick={() => setSettings(true)}
-          >
-            <CircleHelp size={18} />
-          </button>
+    <div
+      className={`app-shell ${dark ? "dark" : "light"}`}
+      style={
+        {
+          "--left-width": `${leftWidth}px`,
+          "--right-width": `${rightWidth}px`,
+        } as CSSProperties
+      }
+    >
+      <header
+        className={`app-title ${isTauri() && navigator.platform.includes("Mac") ? "native-mac" : ""}`}
+        data-tauri-drag-region
+      >
+        <b className="appmark">锻</b>
+        <strong>百工 · 锻</strong>
+        <div className="menus" ref={fileMenu}>
+          {["文件", "编辑", "视图", "帮助"].map((name) => (
+            <div key={name}>
+              <button
+                aria-expanded={menu === name}
+                onClick={() => setMenu(menu === name ? "" : name)}
+              >
+                {name}
+              </button>
+              {menu === name && (
+                <div className="popup">
+                  {name === "文件" ? (
+                    <>
+                      <button
+                        disabled={importDisabled}
+                        onClick={cmd(() => void addSources())}
+                      >
+                        添加素材…
+                      </button>
+                      <button disabled={running} onClick={cmd(addGroup)}>
+                        新建分组
+                      </button>
+                    </>
+                  ) : name === "编辑" ? (
+                    <>
+                      <button
+                        disabled={!entry || running || active.loading}
+                        onClick={cmd(remove)}
+                      >
+                        移除选中素材
+                      </button>
+                      <button onClick={cmd(() => selectGroup(active.id))}>
+                        分组设置
+                      </button>
+                    </>
+                  ) : name === "视图" ? (
+                    <>
+                      <button onClick={cmd(() => setDetails(!details))}>
+                        {details ? "隐藏" : "显示"}详情面板
+                      </button>
+                      <button onClick={cmd(() => setDark(!dark))}>
+                        {dark ? <Sun size={13} /> : <Moon size={13} />}切换外观
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      onClick={cmd(() =>
+                        setNotice(
+                          "支持 MP4、MOV、M4A 和 PCM WAV。添加素材后选择分组预设，开始队列即可导出。",
+                        ),
+                      )}
+                    >
+                      支持的格式与使用说明
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          ))}
         </div>
       </header>
-      <div
-        className={`workspace ${detailsOpen ? "" : "workspace--details-closed"}`}
-        style={
-          {
-            "--left-width": `${leftWidth}px`,
-            "--right-width": `${rightWidth}px`,
-          } as CSSProperties
-        }
-      >
-        <nav className="workspace-nav fang-glass-surface fang-glass-chrome" aria-label="主导航">
-          <span className="nav-caption">工作区</span>
-          {navigation.map(({ id, label, icon: Icon }) => (
-            <button
-              key={id}
-              className={`nav-item ${page === id ? "active" : ""}`}
-              aria-current={page === id ? "page" : undefined}
-              onClick={() => {
-                setPage(id);
-                setDetailsOpen(false);
-                setFolderError("");
-              }}
-            >
-              <Icon size={19} />
-              {label}
-              {id === "queue" && <span className="nav-count">0</span>}
-            </button>
-          ))}
-          <div className="nav-bottom">
-            <div className="engine-note">
-              <span className="status-dot" />
-              <div>
-                <strong>等待冶接入</strong>
-                <p>媒体功能暂未开放</p>
-              </div>
-            </div>
-            <button className="nav-item" onClick={() => setSettings(true)}>
-              <Settings2 size={18} />
-              界面设置
-            </button>
-            <span className="version">百工创作工具集 · 0.1</span>
-          </div>
-        </nav>
-        <PanelDivider
-          side="left"
-          width={leftWidth}
-          min={160}
-          max={300}
-          initial={190}
-          onResize={setLeftWidth}
-        />
-        <main className="main-content">
-          <div className="breadcrumb">
-            工作区 <ChevronRight size={13} />{" "}
-            {navigation.find((n) => n.id === page)?.label}
-          </div>
-          {page === "queue" ? (
-            <>
-              <div className="page-heading">
-                <div>
-                  <h1>转码队列</h1>
-                  <p>按组整理视频，每组使用独立的输出预设。</p>
-                </div>
-                <button className="primary-button" onClick={addGroup}>
+      <nav className="tabs" aria-label="工作区">
+        <button
+          className={page === "queue" ? "active" : ""}
+          onClick={() => setPage("queue")}
+        >
+          转码队列
+        </button>
+        <button
+          className={page === "presets" ? "active" : ""}
+          onClick={() => setPage("presets")}
+        >
+          预设库
+        </button>
+        <div className="push" />
+        <button
+          className="primary"
+          disabled={importDisabled}
+          onClick={() => void addSources()}
+        >
+          添加素材
+        </button>
+      </nav>
+      <div className="document-bar">
+        <File size={13} /> 媒体转码
+      </div>
+      {notice && (
+        <div className="notice" role="status">
+          {notice}
+          <button aria-label="关闭提示" onClick={() => setNotice("")}>
+            <X size={14} />
+          </button>
+        </div>
+      )}
+      {page === "queue" ? (
+        <main
+          className={`work queue-work ${details ? "" : "without-inspector"}`}
+        >
+          <div className="queue-stack">
+            <section className="panel queue-panel">
+              <PanelTitle title="队列" aside={`${groups.length} 个分组`}>
+                {!details && (
+                  <button onClick={() => setDetails(true)}>素材信息</button>
+                )}
+              </PanelTitle>
+              <div className="toolbar">
+                <button
+                  disabled={importDisabled}
+                  onClick={() => void addSources()}
+                >
+                  <Plus size={14} />
+                  添加素材
+                </button>
+                <button disabled={running} onClick={addGroup}>
                   新建分组
                 </button>
+                <div className="push" />
+                <button
+                  className="tint"
+                  disabled={!ready || importDisabled}
+                  onClick={() => void start()}
+                >
+                  <Play size={13} />
+                  开始队列
+                </button>
               </div>
-              <div className="group-summary">
-                <span>{groups.length} 个分组 · 0 个视频</span>
-                <span>分组设置仅保留在本次会话</span>
-              </div>
-              <div className="group-list">
-                {groups.map((group) => (
-                  <section
-                    key={group.id}
-                    className={`queue-group glass fang-glass-surface ${activeGroupId === group.id ? "queue-group--active" : ""}`}
-                    aria-label={group.name}
-                  >
-                    <div className="group-header">
-                      <button
-                        className="group-select"
-                        aria-pressed={activeGroupId === group.id}
-                        onClick={() => showGroup(group.id)}
-                      >
-                        <strong>{group.name}</strong>
-                        <span>0 个视频</span>
-                      </button>
-                      <button
-                        className="text-button"
-                        aria-label={`查看${group.name}详情`}
-                        onClick={() => showGroup(group.id)}
-                      >
-                        详情
-                      </button>
-                      <label className="group-preset">
-                        输出预设
-                        <select
-                          aria-label={`${group.name}的输出预设`}
-                          value={group.preset}
-                          onFocus={() => setActiveGroupId(group.id)}
-                          onChange={(event) => {
-                            setActiveGroupId(group.id);
-                            updateGroup(group.id, {
-                              preset: Number(event.target.value),
-                            });
-                          }}
-                        >
-                          {presets.map((preset, index) => (
-                            <option key={preset.name} value={index}>
-                              {preset.name}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-                      <button
-                        className="icon-button"
-                        aria-label={`移除${group.name}`}
-                        disabled={groups.length === 1}
-                        onClick={() => {
-                          const remaining = groups.filter(
-                            (item) => item.id !== group.id,
-                          );
-                          setGroups(remaining);
-                          if (activeGroupId === group.id) {
-                            setActiveGroupId(remaining[0].id);
-                            setDetailsOpen(false);
-                          }
-                        }}
-                      >
-                        <X size={16} />
-                      </button>
-                    </div>
-                    <div className="group-empty">
-                      <span>此组暂无视频</span>
-                      <button className="text-button" disabled>
-                        添加到此组
-                      </button>
-                    </div>
+              <div className="queue-scroll">
+                <div className="qgrid labels">
+                  <span>素材 / 输出</span>
+                  <span>格式</span>
+                  <span>输出预设</span>
+                  <span>输出位置</span>
+                  <span>状态</span>
+                </div>
+                {groups.map((g) => (
+                  <section key={g.id} aria-label={g.name}>
                     <div
-                      className="group-output"
-                      title={group.outputDir || "尚未设置"}
+                      className={`group-head ${active.id === g.id ? "current" : ""}`}
                     >
-                      保存位置：{group.outputDir || "尚未设置"}
+                      <button
+                        title={
+                          collapsed.includes(g.id) ? "展开分组" : "折叠分组"
+                        }
+                        onClick={() => toggleCollapse(g.id)}
+                      >
+                        {collapsed.includes(g.id) ? (
+                          <ChevronRight size={12} />
+                        ) : (
+                          <ChevronDown size={12} />
+                        )}
+                      </button>
+                      <button onClick={() => selectGroup(g.id)}>
+                        <Folder size={15} />
+                        {g.name}
+                      </button>
+                      <span>{g.entries.length} 个素材</span>
+                      <div className="push" />
+                      <button
+                        className="minor"
+                        onClick={() => selectGroup(g.id)}
+                      >
+                        分组设置
+                      </button>
                     </div>
-                    <div className="group-caption">
-                      组内视频统一使用「{presets[group.preset].name}」 ·
-                      素材导入尚未开放
-                    </div>
+                    {g.dialogError && (
+                      <div role="alert" className="warning">
+                        {g.dialogError}
+                      </div>
+                    )}
+                    {!collapsed.includes(g.id) && (
+                      <>
+                        {g.entries.length === 0 && (
+                          <div className="empty-row">
+                            {g.loading ? "正在读取素材…" : "此组暂无素材"}
+                            <button
+                              disabled={importDisabled}
+                              onClick={() => void addSources(g)}
+                            >
+                              添加到此组
+                            </button>
+                          </div>
+                        )}
+                        {g.entries.map((e) => {
+                          const problem = issueFor(e, presets[g.preset]);
+                          return (
+                            <button
+                              className={`qgrid source-row ${focus?.group === g.id && focus?.path === e.path ? "selected" : ""}`}
+                              key={e.path}
+                              onClick={() => {
+                                setFocus({ group: g.id, path: e.path });
+                                setActiveId(g.id);
+                                setDetails(true);
+                              }}
+                            >
+                              <span className="source-name">
+                                <Thumb entry={e} />
+                                <span>
+                                  <b>{filename(e)}</b>
+                                  <small>
+                                    {e.info?.tracks[0]
+                                      ? trackSummary(e.info.tracks[0])
+                                      : "无法读取"}
+                                  </small>
+                                </span>
+                              </span>
+                              <span>{presets[g.preset].format}</span>
+                              <span>{presets[g.preset].name}</span>
+                              <span title={g.outputDir}>
+                                {g.outputDir || "源文件目录"}
+                              </span>
+                              <span
+                                title={problem || e.result}
+                                className={
+                                  problem || e.state === "failed"
+                                    ? "warning"
+                                    : e.state === "done" ||
+                                        e.state === "running"
+                                      ? "accent"
+                                      : ""
+                                }
+                              >
+                                {problem ? (
+                                  <>
+                                    <TriangleAlert size={12} />
+                                    预检失败
+                                  </>
+                                ) : e.state ? (
+                                  <>
+                                    {e.state === "done" ? (
+                                      <Check size={13} />
+                                    ) : null}
+                                    {stateLabels[e.state]}
+                                  </>
+                                ) : (
+                                  "等待"
+                                )}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </>
+                    )}
                   </section>
                 ))}
               </div>
-              <div className="queue-footer group-footer">
-                <span>0 个任务 · 尚未开始</span>
-                <button className="primary-button" disabled>
-                  开始全部分组
-                  <ArrowRight size={15} />
+              <footer>
+                {count} 个素材 <span className="push" />
+                {groups.filter((g) => g.loading).length
+                  ? "正在读取…"
+                  : `${groups.reduce((n, g) => n + g.entries.filter((e) => e.state === "done").length, 0)} 个已完成`}
+              </footer>
+            </section>
+            <section className="panel activity">
+              <PanelTitle title={logTab ? "任务记录" : "编码状态"}>
+                <button onClick={() => setLogTab(!logTab)}>
+                  {logTab ? "编码状态" : "任务记录"}
                 </button>
-              </div>
-            </>
-          ) : (
-            <>
-              <div className="page-heading">
-                <div>
-                  <h1>预设库</h1>
-                  <p>浏览预设与输出参数。</p>
+              </PanelTitle>
+              {logTab ? (
+                <div className="logs">
+                  {logs.length ? (
+                    logs.map((s, i) => <p key={i}>{s}</p>)
+                  ) : (
+                    <p>暂无任务记录</p>
+                  )}
                 </div>
-                <span className="preview-badge">规划预设 · 尚不可执行</span>
-              </div>
-              <div className="preset-tools">
-                <div className="filter-tabs" aria-label="预设分类">
-                  {["全部", "视频", "音频"].map((f) => (
-                    <button
-                      key={f}
-                      aria-pressed={filter === f}
-                      className={filter === f ? "selected" : ""}
-                      onClick={() => setFilter(f)}
-                    >
-                      {f}
-                    </button>
-                  ))}
-                </div>
-                <label className="search">
-                  <Search size={17} />
-                  <input
-                    aria-label="搜索预设"
-                    placeholder="搜索预设"
-                    value={query}
-                    onChange={(e) => setQuery(e.target.value)}
+              ) : activity ? (
+                <div className="active-job">
+                  <Thumb
+                    large
+                    entry={groups
+                      .find((g) => g.id === activity.group)
+                      ?.entries.find((e) => e.path === activity.path)}
                   />
-                </label>
-              </div>
-              <div className="preset-grid">
-                {presets.map(
-                  (preset, i) =>
-                    (filter === "全部" || preset.type === filter) &&
-                    `${preset.name}${preset.detail}`.includes(query.trim()) && (
-                      <button
-                        key={preset.name}
-                        className={`preset-card glass fang-glass-surface ${selected === i ? "chosen" : ""}`}
-                        aria-pressed={selected === i}
-                        onClick={() => {
-                          setSelected(i);
-                          setDetailsOpen(true);
-                        }}
-                      >
-                        <div className="preset-card-top">
-                          <preset.icon size={25} />
-                          {selected === i ? (
-                            <Check size={17} />
-                          ) : (
-                            <span>{preset.type}</span>
-                          )}
-                        </div>
-                        <h2>{preset.name}</h2>
-                        <p>{preset.detail}</p>
-                        <div className="preset-tags">
-                          <span>{preset.format}</span>
-                          <span>{preset.quality}</span>
-                        </div>
-                      </button>
-                    ),
-                )}
-              </div>
-              {!presets.some(
-                (p) =>
-                  (filter === "全部" || p.type === filter) &&
-                  `${p.name}${p.detail}`.includes(query.trim()),
-              ) && (
-                <div className="empty-state glass fang-glass-surface">
-                  <Search size={28} />
-                  <h2>没有匹配的预设</h2>
-                  <p>试试其他关键词，或切换分类。</p>
+                  <div>
+                    <h3>{activity.name}</h3>
+                    <p>
+                      {activity.preset}　/　{activity.directory}
+                    </p>
+                    <progress value={percent} max={100} />
+                    <span className="progress-text">
+                      {currentState ? stateLabels[currentState] : "编码进度"}　
+                      {percent}%
+                    </span>
+                  </div>
+                </div>
+              ) : (
+                <div className="idle">
+                  <ListVideo size={26} />
+                  <span>等待队列开始</span>
                 </div>
               )}
-              <p className="footnote">
-                这些预设用于界面规划，最终可用格式与参数以冶接入后的能力为准。
-              </p>
+              <footer>
+                <span>
+                  {pausing
+                    ? "当前任务结束后暂停"
+                    : running
+                      ? "正在编码"
+                      : "队列空闲"}
+                </span>
+                <span className="push" />
+                <button disabled={!running} onClick={pause}>
+                  <Pause size={12} />
+                  {pausing ? "继续队列" : "暂停队列"}
+                </button>
+                <button disabled={!running} onClick={() => void stop()}>
+                  <Square size={12} />
+                  停止任务
+                </button>
+              </footer>
+            </section>
+          </div>
+          {details && (
+            <>
+              <PanelDivider
+                side="right"
+                width={rightWidth}
+                min={280}
+                max={520}
+                initial={384}
+                onResize={setRightWidth}
+              />
+              <aside className="panel inspector">
+                <PanelTitle
+                  title={entry ? "素材信息" : "分组设置"}
+                  aside={entry ? "源文件" : active.name}
+                >
+                  <button
+                    aria-label="关闭详情"
+                    onClick={() => setDetails(false)}
+                  >
+                    <X size={13} />
+                  </button>
+                </PanelTitle>
+                {entry ? (
+                  <div className="ins-content">
+                    <Thumb entry={entry} large />
+                    <h2>{filename(entry)}</h2>
+                    <p className="path">{entry.path}</p>
+                    <dl>
+                      <dt>容器</dt>
+                      <dd>{entry.info?.format.toUpperCase() || "—"}</dd>
+                      <dt>持续时间</dt>
+                      <dd>{clockTime(entry.info?.durationSeconds)}</dd>
+                      {entry.info?.tracks.map((t) => (
+                        <div className="dlrow" key={t.index}>
+                          <dt>{t.kind}轨</dt>
+                          <dd>{trackSummary(t)}</dd>
+                        </div>
+                      ))}
+                    </dl>
+                    <h4>解码预检</h4>
+                    <p className={currentReason ? "warning" : "accent"}>
+                      {currentReason || "所选预设的轨道参数通过预检"}
+                    </p>
+                    {entry.result && <p className="path">{entry.result}</p>}
+                    <button
+                      disabled={running || active.loading}
+                      onClick={remove}
+                    >
+                      <X size={13} />
+                      移除素材
+                    </button>
+                    <button onClick={() => selectGroup(active.id)}>
+                      分组设置
+                    </button>
+                  </div>
+                ) : (
+                  <div className="ins-content group-form">{groupMenu}</div>
+                )}
+              </aside>
             </>
           )}
         </main>
-        {detailsOpen && (
-          <>
-            <PanelDivider
-              side="right"
-              width={rightWidth}
-              min={220}
-              max={400}
-              initial={260}
-              onResize={setRightWidth}
-            />
-            <aside className="inspector glass fang-glass-surface">
-              <div className="inspector-title">
-                <strong>{page === "presets" ? "预设详情" : "当前分组"}</strong>
-                <button
-                  className="icon-button"
-                  aria-label="关闭详情"
-                  onClick={() => setDetailsOpen(false)}
-                >
-                  <X size={16} />
-                </button>
-              </div>
-              {page === "queue" && (
-                <div className="group-settings">
-                  <label>
-                    分组名称
-                    <input
-                      aria-label="分组名称"
-                      value={activeGroup.name}
-                      maxLength={40}
-                      onChange={(event) =>
-                        updateGroup(activeGroup.id, {
-                          name: event.target.value,
-                        })
-                      }
-                      onBlur={() => {
-                        if (!activeGroup.name.trim())
-                          updateGroup(activeGroup.id, {
-                            name: `分组 ${activeGroup.id}`,
-                          });
-                      }}
-                    />
-                  </label>
-                  <p>以下设置仅作用于此组的所有视频，不影响其他分组。</p>
-                </div>
-              )}
-              <h2>{current.name}</h2>
-              <p className="inspector-description">{current.detail}</p>
-              <span className="preview-badge">规划中</span>
-              {page === "presets" && (
-                <div className="group-settings">
-                  <label>
-                    应用到分组
-                    <select
-                      aria-label="预设应用目标分组"
-                      value={activeGroupId}
-                      onChange={(event) =>
-                        setActiveGroupId(Number(event.target.value))
-                      }
-                    >
-                      {groups.map((group) => (
-                        <option key={group.id} value={group.id}>
-                          {group.name}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
+      ) : (
+        <main
+          className={`work preset-work ${details ? "" : "without-inspector"}`}
+        >
+          <aside className="panel category">
+            <PanelTitle title="预设分类" />
+            <h4>
+              <ChevronDown size={12} />
+              <Folder size={15} />
+              系统预设
+            </h4>
+            {["全部", "视频", "音频"].map((f) => (
+              <button
+                key={f}
+                className={filter === f ? "selected" : ""}
+                onClick={() => setFilter(f)}
+              >
+                {f === "音频" ? (
+                  <Headphones size={15} />
+                ) : f === "视频" ? (
+                  <FileVideo size={15} />
+                ) : (
+                  <Folder size={15} />
+                )}{" "}
+                {f === "全部" ? "全部预设" : f}
+                <span className="push" />
+                {
+                  presets.filter(
+                    (p) => f === "全部" || (p.video ? "视频" : "音频") === f,
+                  ).length
+                }
+              </button>
+            ))}
+            <h4>当前队列</h4>
+            {groups.map((g) => (
+              <button
+                className={g.id === active.id ? "current-group" : ""}
+                key={g.id}
+                onClick={() => setActiveId(g.id)}
+              >
+                <Folder size={14} />
+                {g.name}
+              </button>
+            ))}
+          </aside>
+          <PanelDivider
+            side="left"
+            width={leftWidth}
+            min={175}
+            max={310}
+            initial={242}
+            onResize={setLeftWidth}
+          />
+          <section className="panel preset-list">
+            <PanelTitle title="预设浏览器" aside="系统预设" />
+            <label className="search">
+              <Search size={14} />
+              <input
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="搜索名称、编码或容器"
+              />
+            </label>
+            <div className="pgrid labels">
+              <span>名称</span>
+              <span>容器</span>
+              <span>尺寸 / 采样率</span>
+            </div>
+            {presets.map(
+              (p, i) =>
+                (filter === "全部" || (p.video ? "视频" : "音频") === filter) &&
+                `${p.name} ${p.format} ${p.detail}`
+                  .toLowerCase()
+                  .includes(query.trim().toLowerCase()) && (
                   <button
-                    className="primary-button"
+                    key={p.id}
+                    className={`pgrid preset-row ${i === selected ? "selected" : ""}`}
                     onClick={() => {
-                      updateGroup(activeGroup.id, { preset: selected });
-                      setPage("queue");
+                      setSelected(i);
+                      setDetails(true);
                     }}
                   >
-                    应用到此组
+                    <span>
+                      {p.video ? (
+                        <FileVideo size={18} />
+                      ) : (
+                        <Headphones size={18} />
+                      )}
+                      <span>
+                        <b>{p.name}</b>
+                        <small>{p.detail}</small>
+                      </span>
+                    </span>
+                    <span>{p.format}</span>
+                    <span>{p.size}</span>
                   </button>
-                  <p>仅更新所选组。浏览预设不会修改其他分组。</p>
-                </div>
-              )}
-              <div className="detail-section">
-                <h3>输出格式</h3>
-                <dl>
-                  <div>
-                    <dt>容器</dt>
-                    <dd>{current.format}</dd>
-                  </div>
-                  <div>
-                    <dt>视频编码</dt>
-                    <dd>{current.video}</dd>
-                  </div>
-                  <div>
-                    <dt>{current.type === "视频" ? "画面尺寸" : "音频编码"}</dt>
-                    <dd>{current.quality}</dd>
-                  </div>
-                </dl>
-              </div>
-              {page === "queue" && (
-                <div className="detail-section group-settings">
-                  <label>
-                    本组保存位置
-                    <input
-                      aria-label="本组保存位置"
-                      placeholder="输入保存目录"
-                      value={activeGroup.outputDir}
-                      onChange={(event) =>
-                        updateGroup(activeGroup.id, {
-                          outputDir: event.target.value,
-                        })
-                      }
-                    />
-                  </label>
+                ),
+            )}
+            <div className="push" />
+            <footer>4 个系统预设</footer>
+          </section>
+          {details && (
+            <>
+              <PanelDivider
+                side="right"
+                width={rightWidth}
+                min={280}
+                max={520}
+                initial={384}
+                onResize={setRightWidth}
+              />
+              <aside className="panel preset-detail">
+                <PanelTitle title="预设参数">
                   <button
-                    className="folder-button"
-                    disabled={!isTauri()}
-                    onClick={() => void chooseOutputDir()}
+                    aria-label="关闭详情"
+                    onClick={() => setDetails(false)}
                   >
-                    <FolderOpen size={16} />
-                    选择文件夹
+                    <X size={13} />
                   </button>
-                  {folderError && <p role="alert">{folderError}</p>}
+                </PanelTitle>
+                <div className="ins-content">
+                  <h2>{preset.name}</h2>
                   <p>
-                    仅用于此组；其他分组可选择不同目录。当前只记录路径，不创建文件。
+                    {preset.video ? "视频" : "音频"} / {preset.format}
                   </p>
+                  <div className="format-preview">
+                    {preset.video ? (
+                      <FileVideo size={40} />
+                    ) : (
+                      <AudioLines size={40} />
+                    )}
+                    <ArrowRight size={20} />
+                    <strong>{preset.size}</strong>
+                  </div>
+                  {preset.video && (
+                    <>
+                      <h4>视频</h4>
+                      <dl>
+                        <dt>编码器</dt>
+                        <dd>H.264</dd>
+                        <dt>画面尺寸</dt>
+                        <dd>{preset.size}</dd>
+                        <dt>缩放</dt>
+                        <dd>保持宽高比</dd>
+                      </dl>
+                    </>
+                  )}
+                  <h4>音频</h4>
+                  <dl>
+                    <dt>编码器</dt>
+                    <dd>AAC-LC · 128 kb/s</dd>
+                    <dt>声道 / 采样率</dt>
+                    <dd>立体声 · 48 kHz</dd>
+                  </dl>
+                  <div className="group-form">
+                    <label>
+                      应用到分组
+                      <select
+                        value={active.id}
+                        onChange={(e) => setActiveId(Number(e.target.value))}
+                      >
+                        {groups.map((g) => (
+                          <option key={g.id} value={g.id}>
+                            {g.name}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <button
+                      className="primary"
+                      disabled={running}
+                      onClick={() => {
+                        setGroup(active.id, { preset: selected });
+                        setPage("queue");
+                        selectGroup(active.id);
+                      }}
+                    >
+                      应用此预设
+                    </button>
+                  </div>
                 </div>
-              )}
-              <div className="inspector-bottom">
-                <span className="status-dot" />
-                <p>
-                  当前版本
-                  <br />
-                  <strong>基础界面预览</strong>
-                </p>
-              </div>
-            </aside>
-          </>
-        )}
-      </div>
+              </aside>
+            </>
+          )}
+        </main>
+      )}
       <footer className="status-bar">
-        <span>
-          <span className="status-dot" />
-          界面预览 · 不处理文件
-        </span>
-        <span>百工·锻 0.1</span>
+        <span className="dot" />
+        百工 · 冶<span className="push" />
+        {active.name}　/　{presets[active.preset].name}
       </footer>
-      <dialog
-        ref={dialogRef}
-        className="settings-dialog glass fang-glass-surface"
-        aria-labelledby="settings-title"
-        onCancel={() => setSettings(false)}
-        onClick={(e) => {
-          if (e.target === e.currentTarget) {
-            const rect = e.currentTarget.getBoundingClientRect();
-            if (
-              e.clientX < rect.left ||
-              e.clientX > rect.right ||
-              e.clientY < rect.top ||
-              e.clientY > rect.bottom
-            )
-              setSettings(false);
-          }
-        }}
-      >
-        <div className="section-heading">
-          <h2 id="settings-title">界面设置</h2>
-          <button
-            autoFocus
-            className="icon-button"
-            aria-label="关闭设置"
-            onClick={() => setSettings(false)}
-          >
-            <X size={18} />
-          </button>
-        </div>
-        <p>设置界面外观。</p>
-        <button className="theme-option" onClick={() => setDark(!dark)}>
-          {dark ? <Moon size={20} /> : <Sun size={20} />}当前为
-          {dark ? "深色" : "浅色"}外观
-          <span>
-            切换主题
-            <ArrowRight size={15} />
-          </span>
-        </button>
-        <div className="settings-note">
-          <strong>本轮：基础界面</strong>
-          <p>
-            可新建、命名和移除空分组，为每组独立选择规划预设。素材导入、媒体预览、转码和文件保存尚未开放，等待冶开发完成后接入。
-          </p>
-        </div>
-      </dialog>
     </div>
   );
 }
