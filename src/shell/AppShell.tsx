@@ -134,6 +134,8 @@ export function AppShell() {
   const [logTab, setLogTab] = useState(false),
     [notice, setNotice] = useState("");
   const [logs, setLogs] = useState<string[]>([]);
+  const [logFilter, setLogFilter] = useState("");
+  const visibleLogs = logs.filter(line => line.startsWith(logFilter));
   const nextGroup = useRef(2),
     nextJob = useRef(1),
     working = useRef(false),
@@ -751,16 +753,24 @@ export function AppShell() {
             </section>
             <section className="panel activity">
               <PanelTitle title={logTab ? "任务记录" : "编码状态"}>
+                {logTab && (
+                  <select aria-label="筛选任务记录" value={logFilter} onChange={e => setLogFilter(e.target.value)}>
+                    <option value="">全部记录</option>
+                    {["已完成", "失败", "已停止"].map(status => (
+                      <option key={status}>{status}</option>
+                    ))}
+                  </select>
+                )}
                 <button onClick={() => setLogTab(!logTab)}>
                   {logTab ? "编码状态" : "任务记录"}
                 </button>
               </PanelTitle>
               {logTab ? (
                 <div className="logs">
-                  {logs.length ? (
-                    logs.map((s, i) => <p key={i}>{s}</p>)
+                  {visibleLogs.length ? (
+                    visibleLogs.map((s, i) => <p key={i}>{s}</p>)
                   ) : (
-                    <p>暂无任务记录</p>
+                    <p>{logFilter ? "没有符合条件的记录" : "暂无任务记录"}</p>
                   )}
                 </div>
               ) : activity ? (
