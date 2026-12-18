@@ -101,3 +101,13 @@ export function clockTime(seconds: number | null | undefined): string {
   const total = Math.max(0, Math.round(seconds * 100));
   return `${String(Math.floor(total / 6000)).padStart(2, "0")}:${String(Math.floor(total / 100) % 60).padStart(2, "0")}.${String(total % 100).padStart(2, "0")}`;
 }
+
+export function canRetry(entry: SourceEntry): boolean {
+  return entry.state === "failed" || entry.state === "stopped";
+}
+
+export function runnable(group: QueueGroup, entry: SourceEntry, retryOnly = false): boolean {
+  return !group.loading &&
+    (canRetry(entry) || (!retryOnly && !entry.state)) &&
+    !issueFor(entry, presets[group.preset]);
+}

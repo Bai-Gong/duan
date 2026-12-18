@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  runnable,
   clockTime,
   issueFor,
   presets,
@@ -51,4 +52,19 @@ describe("队列预设预检", () => {
     expect(clockTime(null)).toBe("—");
     expect(clockTime(59.999)).toBe("01:00.00");
   });
+});
+
+it("批量重试仅处理当前预设可编码的失败和停止项", () => {
+  const entries: SourceEntry[] = [
+    source(audio),
+    { ...source(audio), state: "failed" },
+    { ...source(audio), state: "done" },
+    { ...source(audio), state: "stopped" },
+    { ...source(video), state: "failed" },
+    { ...source(audio), state: "running" },
+  ];
+  const group = { id: 1, name: "A", outputDir: "", preset: 3, entries };
+  expect(entries.filter((e) => runnable(group, e, true))).toEqual([entries[1], entries[3]]);
+  expect(entries.filter((e) => runnable(group, e))).toEqual([entries[0], entries[1], entries[3]]);
+  expect(runnable({ ...group, loading: true }, entries[1], true)).toBe(false);
 });

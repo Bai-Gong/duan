@@ -35,6 +35,8 @@ import {
 } from "lucide-react";
 import { PanelDivider } from "./PanelDivider";
 import {
+  canRetry,
+  runnable,
   clockTime,
   issueFor,
   presets,
@@ -63,8 +65,7 @@ const createGroup = (id: number): QueueGroup => ({
 });
 const filename = (entry: SourceEntry) =>
   entry.info?.name ?? entry.path.split(/[\\/]/).pop() ?? entry.path;
-const canRetry = (entry: SourceEntry) =>
-  entry.state === "failed" || entry.state === "stopped";
+
 const stateLabels = {
   running: "正在编码",
   done: "已完成",
@@ -175,11 +176,12 @@ export function AppShell() {
       ? active.entries.find((e) => e.path === focus.path)
       : undefined;
   const count = groups.reduce((n, g) => n + g.entries.length, 0);
-  const ready = groups.some((g) =>
-    g.entries.some(
-      (e) => e.state !== "done" && !issueFor(e, presets[g.preset]),
-    ),
+  const ready = groups.some((g) => g.entries.some((e) => runnable(g, e)));
+  const retries = groups.reduce(
+    (n, g) => n + g.entries.filter((e) => canRetry(e) && runnable(g, e)).length,
+    0,
   );
+  const completed = groups.some((g) => g.entries.some((e) => e.state === "done"));
   const preset = presets[page === "queue" ? active.preset : selected];
   const setGroup = (
     id: number,
@@ -276,21 +278,26 @@ export function AppShell() {
       setGroup(group.id, { loading: false });
     }
   }
-  const remove = () => {
-    if (!entry || working.current || active.loading) return;
-    if (entry.thumbnail) {
-      URL.revokeObjectURL(entry.thumbnail);
-      thumbs.current.delete(entry.thumbnail);
+  const removeMatching = (matches: (g: QueueGroup, e: SourceEntry) => boolean) => {
+    if (working.current || groups.some((g) => g.loading)) return;
+    for (const g of groups) {
+      for (const e of g.entries) {
+        if (!matches(g, e)) continue;
+        if (e.thumbnail) {
+          URL.revokeObjectURL(e.thumbnail);
+          thumbs.current.delete(e.thumbnail);
+        }
+        if (focus?.group === g.id && focus.path === e.path) setFocus(null);
+        if (activity?.group === g.id && activity.path === e.path) setActivity(null);
+      }
     }
-    setGroups((gs) =>
-      gs.map((g) =>
-        g.id === active.id
-          ? { ...g, entries: g.entries.filter((e) => e.path !== entry.path) }
-          : g,
-      ),
-    );
-    setFocus(null);
+    setGroups((gs) => gs.map((g) => ({
+      ...g,
+      entries: g.entries.filter((e) => !matches(g, e)),
+    })));
   };
+  const remove = () => removeMatching((g, e) => g.id === active.id && e.path === entry?.path);
+  const clearDone = () => removeMatching((_, e) => e.state === "done");
   async function chooseDir() {
     const id = active.id;
     try {
@@ -300,9 +307,9 @@ export function AppShell() {
       setNotice(String(e));
     }
   }
-  async function start(only?: Focus) {
+  async function start(only?: Focus | "retry") {
     if (working.current || !ready || !isTauri()) return;
-    const targetGroups = only
+    const targetGroups = only && only !== "retry"
       ? groups.filter((group) => group.id === only.group && !group.loading)
       : groups;
     working.current = true;
@@ -314,8 +321,8 @@ export function AppShell() {
       for (const g of targetGroups) {
         for (const e of g.entries) {
           if (pauseRequested.current) break;
-          if (only && (e.path !== only.path || !canRetry(e))) continue;
-          if (e.state === "done" || issueFor(e, presets[g.preset])) continue;
+          if (only && only !== "retry" && e.path !== only.path) continue;
+          if (!runnable(g, e, !!only)) continue;
           const id = nextJob.current++;
           activeJob.current = id;
           setActivity({
@@ -401,7 +408,8 @@ export function AppShell() {
           ),
       )
     : 0;
-  const importDisabled = !isTauri() || groups.some((g) => g.loading) || running;
+  const busy = groups.some((g) => g.loading) || running;
+  const importDisabled = !isTauri() || busy;
   const currentState =
     activity &&
     groups
@@ -453,7 +461,7 @@ export function AppShell() {
       </button>
       {groups.length > 1 && (
         <button
-          disabled={running || active.loading || !!active.entries.length}
+          disabled={busy || !!active.entries.length}
           onClick={() => {
             setGroups((gs) => gs.filter((g) => g.id !== active.id));
             selectGroup(groups.find((g) => g.id !== active.id)!.id);
@@ -506,10 +514,13 @@ export function AppShell() {
                   ) : name === "编辑" ? (
                     <>
                       <button
-                        disabled={!entry || running || active.loading}
+                        disabled={!entry || busy}
                         onClick={cmd(remove)}
                       >
                         移除选中素材
+                      </button>
+                      <button disabled={!completed || busy} onClick={cmd(clearDone)}>
+                        移除全部已完成任务
                       </button>
                       <button onClick={cmd(() => selectGroup(active.id))}>
                         分组设置
@@ -597,6 +608,12 @@ export function AppShell() {
                   新建分组
                 </button>
                 <div className="push" />
+                {retries > 0 && (
+                  <button disabled={importDisabled} onClick={() => void start("retry")}>
+                    <RotateCcw size={13} />
+                    重试失败及停止项（{retries}）
+                  </button>
+                )}
                 <button
                   className="tint"
                   disabled={!ready || importDisabled}
@@ -838,7 +855,7 @@ export function AppShell() {
                     {entry.result && <p className="path">{entry.result}</p>}
                     {canRetry(entry) && (
                       <button
-                        disabled={running || active.loading || !!currentReason}
+                        disabled={busy || !!currentReason}
                         onClick={() => void start({ group: active.id, path: entry.path })}
                       >
                         <RotateCcw size={13} />
@@ -846,7 +863,7 @@ export function AppShell() {
                       </button>
                     )}
                     <button
-                      disabled={running || active.loading}
+                      disabled={busy}
                       onClick={remove}
                     >
                       <X size={13} />
